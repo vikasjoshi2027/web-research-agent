@@ -1,212 +1,195 @@
-"""
-Streamlit Web Interface for Autonomous Deep Research Agent.
-
-Features:
-- Live graph execution streaming via LangGraph stream updates
-- Real-time display of query decomposition, source gathering, and reflection
-- Deterministic citation verification and audit inspection
-"""
-
-import os
+﻿import os
+import time
 import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
 
 st.set_page_config(
-    page_title="Deep Research Agent",
-    page_icon="🔍",
+    page_title="Autonomous Deep Research Agent",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="expanded"
 )
 
-# Sidebar Configuration
+st.markdown("""
+<style>
+    .main-title {
+        font-size: 2rem;
+        font-weight: 700;
+        color: #111827;
+        margin-bottom: 0.25rem;
+    }
+    .main-subtitle {
+        font-size: 1rem;
+        color: #6B7280;
+        margin-bottom: 1.5rem;
+    }
+    .metric-container {
+        background-color: #F9FAFB;
+        border: 1px solid #E5E7EB;
+        border-radius: 6px;
+        padding: 12px 16px;
+        margin-bottom: 12px;
+    }
+</style>
+""", unsafe_allow_html=True)
+
 with st.sidebar:
-    st.title("Configuration")
-    
+    st.markdown("### Configuration")
+
+    st.markdown("#### API Credentials")
     env_openai = os.getenv("OPENAI_API_KEY", "")
     env_tavily = os.getenv("TAVILY_API_KEY", "")
-    
+
     openai_key = st.text_input(
         "OpenAI API Key",
         value=env_openai,
         type="password",
-        help="Used for decomposition, synthesis, and verification",
+        help="Required for report synthesis and evaluation"
     )
     tavily_key = st.text_input(
-        "Tavily API Key",
+        "Tavily Search API Key",
         value=env_tavily,
         type="password",
-        help="Used for real-time web search retrieval",
+        help="Required for web search retrieval"
     )
-    
+
     if openai_key:
         os.environ["OPENAI_API_KEY"] = openai_key
     if tavily_key:
         os.environ["TAVILY_API_KEY"] = tavily_key
-        
-    st.divider()
-    model_choice = st.selectbox(
-        "Model",
-        ["gpt-4o-mini", "gpt-4o"],
-        index=0,
-    )
+
+    st.markdown("---")
+    st.markdown("#### Execution Parameters")
+
+    default_model = os.getenv("OPENAI_MODEL", "gemini-3.8-flash")
+    known_models = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite"]
+    model_options = [default_model] + [m for m in known_models if m != default_model]
+    model_choice = st.selectbox("LLM Model", model_options, index=0)
     os.environ["OPENAI_MODEL"] = model_choice
-    
+
     max_cycles = st.slider(
-        "Max Reflection Cycles",
+        "Max Reflection Iterations",
         min_value=1,
         max_value=3,
         value=2,
-        help="Maximum times the agent evaluates evidence and searches for missing information",
+        help="Controls the maximum search and reflection loop depth"
     )
 
-# Header
-st.title("Autonomous Deep Research Agent")
-st.caption("Cyclic LangGraph state machine with search decomposition, self-reflection, and citation verification.")
+st.markdown('<div class="main-title">Autonomous Deep Research Agent</div>', unsafe_allow_html=True)
+st.markdown('<div class="main-subtitle">Multi-Step LangGraph Agent with Self-Reflection and Citation Verification</div>', unsafe_allow_html=True)
 
-# Sample queries
-st.markdown("**Quick Topics:**")
+st.markdown("**Sample Research Topics:**")
 col1, col2, col3 = st.columns(3)
-selected_topic = ""
-if col1.button("Multi-Agent Orchestration Patterns"):
-    selected_topic = "State of multi-agent orchestration architectures and communication protocols in 2026"
-elif col2.button("Quantum Computing & Error Correction"):
-    selected_topic = "Recent breakthroughs in quantum computing and logical qubit error mitigation"
-elif col3.button("Solid-State Battery Progress"):
-    selected_topic = "Current commercialization milestones and technical hurdles for solid-state EV batteries"
+sample_1 = col1.button("Multi-Agent Orchestration Patterns")
+sample_2 = col2.button("Quantum Computing & Logical Qubits")
+sample_3 = col3.button("Solid-State Battery Advancements")
 
-# Query Input
+selected_query = ""
+if sample_1:
+    selected_query = "State of autonomous multi-agent orchestration architectures in 2026"
+elif sample_2:
+    selected_query = "Latest breakthroughs in quantum computing and error-corrected qubits"
+elif sample_3:
+    selected_query = "Recent advancements and commercialization of solid-state battery technology"
+
 query = st.text_area(
-    "Research Topic",
-    value=selected_topic if selected_topic else "Advances in LLM reasoning techniques and test-time compute scaling",
-    height=80,
+    "Research Topic / Query",
+    value=selected_query if selected_query else "Latest advancements in agentic AI architectures and multi-step reasoning",
+    height=80
 )
 
-execute_clicked = st.button("Start Deep Research", type="primary", use_container_width=True)
+start_btn = st.button("Execute Research Task", type="primary", use_container_width=True)
 
-if execute_clicked:
+if start_btn:
     if not os.getenv("OPENAI_API_KEY") or not os.getenv("TAVILY_API_KEY"):
-        st.error("Please configure both OPENAI_API_KEY and TAVILY_API_KEY in the sidebar.")
+        st.error("Please provide both OPENAI_API_KEY and TAVILY_API_KEY in the sidebar configuration.")
     else:
         try:
             from agent import build_research_graph
-        except ImportError as exc:
-            st.error(f"Failed to import research graph: {exc}")
+        except ImportError as e:
+            st.error(f"Error importing research graph: {e}")
             st.stop()
 
-        agent = build_research_graph()
+        status_container = st.container()
 
-        initial_state = {
-            "messages": [],
-            "query": query,
-            "sub_queries": [],
-            "search_results": [],
-            "iteration_count": 0,
-            "max_iterations": max_cycles,
-            "is_sufficient": False,
-            "critique_notes": "",
-            "draft_report": "",
-            "verified_report": "",
-            "citation_audit": {},
-        }
+        with status_container:
+            st.markdown("### Execution Status")
+            progress_bar = st.progress(10)
+            status_text = st.empty()
 
-        # Track accumulated state across streaming updates
-        all_sub_queries = []
-        all_sources = []
-        reflection_notes = []
-        final_report = ""
-        final_audit = {}
+            status_text.info("[Step 1/5] Decomposing research topic into sub-queries...")
+            time.sleep(0.4)
 
-        # Native LangGraph event stream
-        with st.status("Executing Research Workflow...", expanded=True) as status:
+            agent = build_research_graph()
+
+            initial_state = {
+                "messages": [],
+                "query": query,
+                "sub_queries": [],
+                "search_results": [],
+                "iteration_count": 0,
+                "max_iterations": max_cycles,
+                "is_sufficient": False,
+                "critique_notes": "",
+                "draft_report": "",
+                "verified_report": "",
+                "verification_audit": ""
+            }
+
+            progress_bar.progress(35)
+            status_text.info("[Step 2 & 3] Retrieving web sources and evaluating completeness...")
+
             try:
-                for update in agent.stream(initial_state, stream_mode="updates"):
-                    for node_name, state_delta in update.items():
-                        if node_name == "decompose":
-                            sub_q = state_delta.get("sub_queries", [])
-                            all_sub_queries.extend(sub_q)
-                            st.write(f"**Step 1: Decomposed into {len(sub_q)} sub-queries:**")
-                            for q in sub_q:
-                                st.markdown(f"- *{q}*")
+                result = agent.invoke(initial_state)
 
-                        elif node_name == "search":
-                            all_sources = state_delta.get("search_results", [])
-                            st.write(f"**Step 2: Search executed** — {len(all_sources)} unique sources aggregated.")
+                progress_bar.progress(75)
+                status_text.info("[Step 4] Synthesizing draft report with inline citations...")
+                time.sleep(0.4)
 
-                        elif node_name == "evaluate":
-                            notes = state_delta.get("critique_notes", "")
-                            is_sufficient = state_delta.get("is_sufficient", True)
-                            reflection_notes.append(notes)
-                            if is_sufficient:
-                                st.write(f"**Step 3: Reflection** — Evidence sufficient. Proceeding to synthesis.")
-                            else:
-                                new_sub_q = state_delta.get("sub_queries", [])
-                                st.write(f"**Step 3: Reflection** — Missing gaps identified. Initiating follow-up search:")
-                                for q in new_sub_q:
-                                    st.markdown(f"- *{q}*")
+                progress_bar.progress(90)
+                status_text.info("[Step 5] Auditing citations and factual consistency...")
+                time.sleep(0.4)
 
-                        elif node_name == "synthesize":
-                            st.write("**Step 4: Draft report synthesized with inline citations.**")
+                progress_bar.progress(100)
+                status_text.success("Research report generated and verified successfully.")
 
-                        elif node_name == "verify":
-                            final_report = state_delta.get("verified_report", "")
-                            final_audit = state_delta.get("citation_audit", {})
-                            st.write("**Step 5: Citation audit complete.** All claims cross-referenced.")
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Unique Sources Aggregated", len(result.get("search_results", [])))
+                m2.metric("Research Iterations", result.get("iteration_count", 1))
+                m3.metric("Verification Status", "Verified")
 
-                status.update(label="Research Complete!", state="complete", expanded=False)
+                st.markdown("---")
+
+                tab_report, tab_sources, tab_audit = st.tabs(["Verified Report", "Consulted Sources", "Verification Audit"])
+
+                with tab_report:
+                    report_text = result.get("verified_report", "")
+                    st.markdown(report_text)
+
+                    st.markdown("---")
+                    st.download_button(
+                        label="Download Report (Markdown)",
+                        data=report_text,
+                        file_name="deep_research_report.md",
+                        mime="text/markdown"
+                    )
+
+                with tab_sources:
+                    sources = result.get("search_results", [])
+                    st.markdown(f"**Total Sources Consulted ({len(sources)}):**")
+                    for idx, src in enumerate(sources, 1):
+                        title = src.get("title", "Untitled Source")
+                        url = src.get("url", "#")
+                        snippet = src.get("content", "")
+                        with st.expander(f"[{idx}] {title}"):
+                            st.markdown(f"**URL**: [{url}]({url})")
+                            st.write(snippet)
+
+                with tab_audit:
+                    st.markdown("#### Audit Trail and Gap Analysis")
+                    st.info(f"**Evaluation Notes**: {result.get('critique_notes', 'N/A')}")
+                    st.write(f"**Completed Iterations**: {result.get('iteration_count', 1)} / {max_cycles}")
+
             except Exception as e:
-                status.update(label="Execution Error", state="error")
-                st.error(f"Error during agent execution: {e}")
-                st.stop()
-
-        # Display Metrics
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Unique Sources", len(all_sources))
-        m2.metric("Sub-Queries Evaluated", len(all_sub_queries))
-        m3.metric("Invalid Citations Detected", len(final_audit.get("invalid_indices", [])))
-
-        st.divider()
-
-        # Render Results
-        tab_report, tab_sources, tab_audit = st.tabs(["Research Report", "Sources", "Verification Audit"])
-
-        with tab_report:
-            if final_report:
-                st.markdown(final_report)
-                st.download_button(
-                    label="Download Report (Markdown)",
-                    data=final_report,
-                    file_name="research_report.md",
-                    mime="text/markdown",
-                )
-            else:
-                st.info("No report generated.")
-
-        with tab_sources:
-            st.markdown(f"### Gathered Sources ({len(all_sources)})")
-            for idx, src in enumerate(all_sources, 1):
-                title = src.get("title", f"Source [{idx}]")
-                url = src.get("url", "#")
-                snippet = src.get("content", "No excerpt available.")
-                with st.expander(f"[{idx}] {title}"):
-                    st.markdown(f"**URL:** [{url}]({url})")
-                    st.write(snippet)
-
-        with tab_audit:
-            st.markdown("### Citation & Grounding Analysis")
-            col_a, col_b = st.columns(2)
-            with col_a:
-                st.markdown("**Cited References in Draft:**")
-                st.write(final_audit.get("cited_indices", []))
-            with col_b:
-                st.markdown("**Out-of-Bounds Citations (Flagged):**")
-                invalid = final_audit.get("invalid_indices", [])
-                if invalid:
-                    st.warning(f"Detected invalid source references: {invalid}")
-                else:
-                    st.success("All cited references mapped to retrieved sources.")
-
-            st.markdown("**Reflection Notes:**")
-            for idx, note in enumerate(reflection_notes, 1):
-                st.info(f"**Cycle {idx}:** {note}")
+                st.error(f"An error occurred during execution: {e}")

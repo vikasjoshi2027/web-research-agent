@@ -1,23 +1,11 @@
-"""
-Autonomous Deep Research Agent with Iterative Refinement and Citation Verification.
-
-Architecture:
-1. Decompose: Splits a broad research prompt into focused sub-queries.
-2. Search: Executes web search via Tavily and deduplicates results by URL.
-3. Evaluate: Identifies information gaps and determines whether another search loop is needed.
-4. Synthesize: Compiles findings into a structured technical draft with inline citations.
-5. Verify: Programmatically checks citation bounds and audits factual consistency against source passages.
-"""
-
-import argparse
+﻿import argparse
 import json
 import os
-import re
-import sys
-from typing import Annotated, Any, Dict, List, Optional, TypedDict
+from typing import Annotated, Any, Dict, List, TypedDict
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langchain_tavily import TavilySearch
 from langgraph.graph import END, StateGraph
@@ -37,80 +25,85 @@ class ResearchState(TypedDict):
     critique_notes: str
     draft_report: str
     verified_report: str
-    citation_audit: Dict[str, Any]
+    verification_audit: str
 
 
 def get_llm(temperature: float = 0.2) -> ChatOpenAI:
-    """Instantiate ChatOpenAI using environment configuration."""
     model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-    return ChatOpenAI(model=model_name, temperature=temperature)
-
-
-def parse_json_from_response(text: str) -> Any:
-    """Extracts and parses JSON from model output, handling markdown code fences."""
-    cleaned = text.strip()
-    if "```" in cleaned:
-        match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
-        if match:
-            cleaned = match.group(1).strip()
-    return json.loads(cleaned)
-
-
-def extract_citation_indices(text: str) -> List[int]:
-    """Extracts unique citation indices like [1], [2] from text."""
-    matches = re.findall(r"\[(\d+)\]", text)
-    return sorted(list(set(int(m) for m in matches)))
+    return ChatOpenAI(
+        model=model_name,
+        max_retries=6,
+        temperature=temperature,
+        base_url=os.getenv("OPENAI_BASE_URL") or None,
+    )
 
 
 def decompose_query(state: ResearchState) -> Dict[str, Any]:
-    """Breaks down the main research query into 3 distinct investigative angles."""
     query = state["query"]
-    prompt = f"""Break down this research topic into 3 specific, non-overlapping search queries to investigate:
-1. Core mechanisms, foundations, and current standard practice
-2. Recent developments, breakthroughs, or state-of-the-art updates
-3. Key technical limitations, trade-offs, and open challenges
+    print(f"\n[INFO] [Step 1/5] Decomposing research topic: '{query}'...")
 
-Topic: {query}
+    prompt = f"""You are a senior technical research strategist. Analyze the user's research topic and generate 3 distinct, targeted search queries covering:
+1. Background and foundational concepts
+2. Recent technical breakthroughs and state-of-the-art developments
+3. Current limitations, challenges, and future outlook
 
-Respond ONLY with a valid JSON array of 3 strings. Example:
+Research Topic: {query}
+
+Return ONLY a JSON array of 3 strings. Example:
 ["query 1", "query 2", "query 3"]
 """
 
-    llm = get_llm(temperature=0.2)
+    llm = get_llm(temperature=0.3)
     response = llm.invoke([
-        SystemMessage(content="You generate structured JSON search queries. Output valid JSON only."),
-        HumanMessage(content=prompt),
+        SystemMessage(content="You generate structured JSON search queries."),
+        HumanMessage(content=prompt)
     ])
 
+    content = response.content.strip()
+    if content.startswith("```"):
+        lines = content.splitlines()
+        if lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        content = "\n".join(lines).strip()
+
     try:
-        sub_queries = parse_json_from_response(response.content)
+        sub_queries = json.loads(content)
         if not isinstance(sub_queries, list) or len(sub_queries) == 0:
-            raise ValueError("Expected a non-empty list")
+            sub_queries = [query]
     except Exception:
-        # Fallback to sensible defaults if JSON parsing fails
-        sub_queries = [
-            f"{query} architecture and fundamentals",
-            f"{query} recent developments and benchmarks",
-            f"{query} limitations and trade-offs",
-        ]
+        sub_queries = [f"{query} overview", f"{query} breakthroughs", f"{query} challenges"]
+
+    print("       Generated sub-queries:")
+    for idx, q in enumerate(sub_queries, 1):
+        print(f"       {idx}. {q}")
 
     return {
         "sub_queries": sub_queries,
-        "iteration_count": state.get("iteration_count", 0) + 1,
+        "iteration_count": state.get("iteration_count", 0) + 1
     }
 
 
+def normalize_url(url: str) -> str:
+    p = urlparse(url)
+    return p.netloc.lower().removeprefix("www.") + p.path.rstrip("/")
+
+
 def execute_searches(state: ResearchState) -> Dict[str, Any]:
-    """Queries Tavily and appends deduplicated results based on URL."""
     sub_queries = state.get("sub_queries", [state["query"]])
     existing_results = state.get("search_results", [])
-    seen_urls = {r.get("url") for r in existing_results if r.get("url")}
+    seen_urls = {normalize_url(r["url"]) for r in existing_results if r.get("url")}
     new_results = list(existing_results)
 
+    current_iter = state.get("iteration_count", 1)
+    print(f"\n[INFO] [Step 2/5] Executing search across {len(sub_queries)} queries (Iteration {current_iter})...")
+
     try:
-        tavily = TavilySearch(max_results=3)
+        tool = TavilySearch(max_results=3)
         for q in sub_queries:
-            raw = tavily.invoke(q)
+            print(f"       - Querying: '{q}'")
+            raw = tool.invoke(q)
             items = []
             if isinstance(raw, dict):
                 items = raw.get("results", [])
@@ -119,187 +112,182 @@ def execute_searches(state: ResearchState) -> Dict[str, Any]:
 
             for item in items:
                 url = item.get("url")
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
+                key = normalize_url(url) if url else None
+                if key and key not in seen_urls:
+                    seen_urls.add(key)
                     new_results.append(item)
     except Exception as exc:
-        print(f"[Search Warning] Query execution failed: {exc}", file=sys.stderr)
+        print(f"[WARNING] Search API encountered an exception: {exc}")
 
+    print(f"       Total unique sources aggregated: {len(new_results)}")
     return {"search_results": new_results}
 
 
 def evaluate_completeness(state: ResearchState) -> Dict[str, Any]:
-    """Reflection step: Audits gathered evidence to detect gaps and determine termination."""
     query = state["query"]
     results = state.get("search_results", [])
     current_iteration = state.get("iteration_count", 1)
     max_iterations = state.get("max_iterations", 2)
 
-    # Deterministic recursion guard
+    print(f"\n[INFO] [Step 3/5] Evaluating evidence completeness (Cycle {current_iteration}/{max_iterations})...")
+
     if current_iteration >= max_iterations:
-        return {
-            "is_sufficient": True,
-            "critique_notes": f"Reached maximum iteration limit ({max_iterations}). Proceeding to synthesis.",
-        }
+        print("       Maximum iteration depth reached. Proceeding to synthesis.")
+        return {"is_sufficient": True, "critique_notes": "Maximum iterations reached."}
 
-    evidence_excerpts = []
-    for idx, r in enumerate(results[:10], 1):
-        title = r.get("title", "Untitled")
-        content = r.get("content", "")[:350].strip()
-        evidence_excerpts.append(f"[{idx}] {title}: {content}")
-    context = "\n".join(evidence_excerpts)
+    snippets = [f"- {r.get('title')}: {r.get('content', '')[:200]}..." for r in results[:8]]
+    context = "\n".join(snippets)
 
-    prompt = f"""Evaluate whether the gathered evidence provides sufficient technical depth to draft a comprehensive report on:
-Topic: {query}
+    prompt = f"""You are a research auditor evaluating information sufficiency.
+Target Topic: {query}
 
 Retrieved Evidence Summaries:
 {context}
 
-Respond strictly in JSON:
+Determine whether the gathered evidence is comprehensive and deep enough to draft a thorough, authoritative technical report.
+Respond strictly in valid JSON:
 {{
-  "is_sufficient": boolean,
-  "reasoning": "brief explanation of what is covered vs missing",
+  "is_sufficient": true/false,
+  "reasoning": "Explanation of coverage or missing gaps",
   "follow_up_queries": ["query 1", "query 2"]
 }}
-If is_sufficient is true, leave follow_up_queries empty.
 """
 
     llm = get_llm(temperature=0.1)
     response = llm.invoke([
         SystemMessage(content="You evaluate research data completeness and respond strictly in JSON."),
-        HumanMessage(content=prompt),
+        HumanMessage(content=prompt)
     ])
 
+    content = response.content.strip()
+    if content.startswith("```"):
+        lines = content.splitlines()
+        if lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        content = "\n".join(lines).strip()
+
     try:
-        data = parse_json_from_response(response.content)
-        is_sufficient = data.get("is_sufficient", True)
-        follow_up = data.get("follow_up_queries", [])
-        critique = data.get("reasoning", "Evaluation complete.")
+        evaluation = json.loads(content)
+        is_sufficient = evaluation.get("is_sufficient", True)
+        follow_up = evaluation.get("follow_up_queries", [])
+        critique = evaluation.get("reasoning", "")
     except Exception:
         is_sufficient = True
         follow_up = []
-        critique = "Defaulted to sufficient after parse error."
+        critique = "Evaluation defaulted to complete."
 
     if not is_sufficient and follow_up:
+        print(f"       Information gaps identified: {critique}")
+        print(f"       Scheduling follow-up queries: {follow_up}")
         return {
             "is_sufficient": False,
-            "sub_queries": follow_up[:3],
+            "sub_queries": follow_up,
             "critique_notes": critique,
-            "iteration_count": current_iteration + 1,
+            "iteration_count": current_iteration + 1
         }
-
-    return {
-        "is_sufficient": True,
-        "critique_notes": critique,
-    }
+    else:
+        print(f"       Evidence evaluated as sufficient. {critique}")
+        return {
+            "is_sufficient": True,
+            "critique_notes": critique
+        }
 
 
 def synthesize_draft(state: ResearchState) -> Dict[str, Any]:
-    """Compiles gathered sources into a structured technical draft with inline citations."""
     query = state["query"]
     results = state.get("search_results", [])
+    print("\n[INFO] [Step 4/5] Synthesizing comprehensive research report draft with citations...")
 
-    source_blocks = []
+    context_lines = []
     for idx, r in enumerate(results, 1):
-        title = r.get("title", "Untitled")
+        title = r.get("title", "Untitled Source")
         url = r.get("url", "N/A")
-        content = r.get("content", "").strip()
-        source_blocks.append(f"Source [{idx}]: {title}\nURL: {url}\nExcerpt: {content}\n")
+        content = r.get("content", "")
+        context_lines.append(f"Source [{idx}]: {title}\nURL: {url}\nContent: {content}\n")
 
-    context = "\n---\n".join(source_blocks) if source_blocks else "No search evidence available."
+    context = "\n".join(context_lines) if context_lines else "No search evidence available."
 
-    prompt = f"""Write an in-depth technical research report on: {query}
+    prompt = f"""You are a senior technical research analyst.
+Write an authoritative, rigorous, and well-structured technical research report on the topic below based on the provided numbered sources.
 
-Use ONLY the provided evidence sources below. You MUST cite sources using inline brackets like [1], [2] when referencing factual claims, data, or design choices.
+Topic: {query}
 
 Evidence Sources:
 {context}
 
-Structure:
-# Executive Summary
-# Architectural Overview & Core Concepts
-# Technical Findings & Analysis
-# Real-World Applications & Implementations
-# Open Challenges & Future Outlook
-# References
-
-Ensure every cited number [X] corresponds to a valid source listed above.
+Requirements:
+1. Include inline citations [1], [2], etc., for every factual statement, statistic, or architectural finding.
+2. Structure the report as follows:
+   # Executive Summary
+   # Core Concepts and Architectural Foundations
+   # Detailed Findings and Technical Analysis
+   # Real-World Applications and Case Studies
+   # Challenges, Trade-offs, and Future Outlook
+   # References and Cited Sources
+3. Maintain an academic, precise, and professional tone throughout.
 """
 
     llm = get_llm(temperature=0.2)
     response = llm.invoke([
-        SystemMessage(content="You are a technical research writer. You write precise reports with grounded citations."),
-        HumanMessage(content=prompt),
+        SystemMessage(content="You are an expert technical researcher producing cited reports."),
+        HumanMessage(content=prompt)
     ])
 
     return {"draft_report": response.content}
 
 
 def verify_citations(state: ResearchState) -> Dict[str, Any]:
-    """Performs deterministic citation checking and verifies factual alignment with sources."""
     draft = state.get("draft_report", "")
     results = state.get("search_results", [])
+    print("\n[INFO] [Step 5/5] Auditing citations and factual consistency against source text...")
 
-    # 1. Deterministic citation bounds checking
-    cited_indices = extract_citation_indices(draft)
-    valid_range = set(range(1, len(results) + 1))
-    invalid_indices = [idx for idx in cited_indices if idx not in valid_range]
-
-    # 2. Build full context for sources cited in the draft
-    source_context_list = []
+    source_map = []
     for idx, r in enumerate(results, 1):
-        # Include substantial context (up to 1200 chars) for thorough cross-checking
-        snippet = r.get("content", "")[:1200].strip()
-        source_context_list.append(f"Source [{idx}] ({r.get('title', 'N/A')}):\n{snippet}\n")
-    source_context = "\n".join(source_context_list)
+        source_map.append(f"[{idx}] {r.get('title')}: {r.get('content', '')}")
+    sources_summary = "\n".join(source_map)
 
-    prompt = f"""Review the following draft report and audit every cited claim against the provided source passages.
+    prompt = f"""You are a strict Citation Verification and Fact-Checking Auditor.
 
-Source Passages:
-{source_context}
+For every sentence in the draft that has an inline citation [X], check it against source [X] below.
+A claim is SUPPORTED only if the source text states it: same subject, same numbers, same level of certainty.
+- If a source says a company "claims" or something "could" happen, keep that hedge.
+- If a number or fact belongs to a different subject in the source (for example a figure about silicon anodes used for lithium metal), it is NOT supported.
+- If the cited source does not contain the claim but another listed source does, fix the citation.
+- If no source contains it, remove it or mark it "(unverified)". Never add new facts of your own.
+
+Source Texts:
+{sources_summary}
 
 Draft Report:
 {draft}
 
-Your Tasks:
-1. Verify that claims attributed to [X] are accurately reflected in Source [X].
-2. If any claim is misattributed or unsupported, refine or qualify the text.
-3. Keep valid inline citations intact.
-4. At the very end of the report, append an '### Citation & Fact-Check Audit' section with:
-   - Total sources cited vs available
-   - Any claims refined during verification
-   - Verification Confidence: High or Medium
+Output the corrected final report first. Then add a '### Verification Audit' section containing:
+1. Every claim you changed: the original wording, the new wording, and the reason.
+2. Any reference listed but never cited in the body.
+3. A confidence rating of High, Medium or Low. Use Low if you made more than 3 corrections or if many claims rest on blog or vendor pages. Explain the rating in one sentence.
 """
 
     llm = get_llm(temperature=0.1)
     response = llm.invoke([
-        SystemMessage(content="You are a factual verification auditor. You preserve truth and accurate citations."),
-        HumanMessage(content=prompt),
+        SystemMessage(content="You are a meticulous citation auditor and fact-checker."),
+        HumanMessage(content=prompt)
     ])
-
-    audit_summary = {
-        "cited_indices": cited_indices,
-        "invalid_indices": invalid_indices,
-        "total_sources_available": len(results),
-        "out_of_bounds_detected": len(invalid_indices) > 0,
-    }
 
     return {
         "verified_report": response.content,
-        "citation_audit": audit_summary,
-        "messages": [response],
+        "messages": [response]
     }
 
 
 def route_research(state: ResearchState) -> str:
-    """Routes back to search if gaps remain, otherwise proceeds to synthesis."""
     if state.get("is_sufficient", True):
         return "synthesize"
     return "search"
 
 
 def build_research_graph():
-    """Builds and compiles the cyclic LangGraph workflow."""
     workflow = StateGraph(ResearchState)
 
     workflow.add_node("decompose", decompose_query)
@@ -317,8 +305,8 @@ def build_research_graph():
         route_research,
         {
             "search": "search",
-            "synthesize": "synthesize",
-        },
+            "synthesize": "synthesize"
+        }
     )
 
     workflow.add_edge("synthesize", "verify")
@@ -329,24 +317,32 @@ def build_research_graph():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Autonomous Deep Research Agent with LangGraph"
+        description="Autonomous Deep Research Agent with Iterative Refinement and Citation Verification"
     )
     parser.add_argument(
         "--query",
         type=str,
-        default="State of multi-agent orchestration architectures in 2026",
-        help="Research query to investigate",
+        default="Architectures and reasoning patterns in autonomous multi-agent AI systems (2025/2026)",
+        help="Research topic or question to investigate",
     )
     parser.add_argument(
         "--max-iterations",
         type=int,
         default=2,
-        help="Maximum search/reflection cycles (default: 2)",
+        help="Maximum search and reflection cycles (default: 2)",
     )
     args = parser.parse_args()
 
-    if not os.getenv("OPENAI_API_KEY") or not os.getenv("TAVILY_API_KEY"):
-        print("[Warning] Ensure OPENAI_API_KEY and TAVILY_API_KEY are configured in .env", file=sys.stderr)
+    openai_key = os.getenv("OPENAI_API_KEY")
+    tavily_key = os.getenv("TAVILY_API_KEY")
+
+    if not openai_key or not tavily_key:
+        print("[WARNING] Missing API credentials in environment.")
+        if not openai_key:
+            print("          - OPENAI_API_KEY is not set")
+        if not tavily_key:
+            print("          - TAVILY_API_KEY is not set")
+        print("          Ensure .env is configured before running live searches.\n")
 
     agent = build_research_graph()
 
@@ -361,35 +357,27 @@ def main():
         "critique_notes": "",
         "draft_report": "",
         "verified_report": "",
-        "citation_audit": {},
+        "verification_audit": ""
     }
 
-    print(f"\n[Agent] Starting research on: '{args.query}' (Max Cycles: {args.max_iterations})\n")
+    print("=" * 75)
+    print("Autonomous Deep Research Agent")
+    print(f"Topic: {args.query}")
+    print(f"Max Iterations: {args.max_iterations}")
+    print("=" * 75)
 
-    # Stream node transitions for live CLI feedback
-    for update in agent.stream(initial_state, stream_mode="updates"):
-        for node_name, state_delta in update.items():
-            if node_name == "decompose":
-                queries = state_delta.get("sub_queries", [])
-                print(f"[1/5 Decompose] Generated {len(queries)} sub-queries:")
-                for q in queries:
-                    print(f"  - {q}")
-            elif node_name == "search":
-                sources = state_delta.get("search_results", [])
-                print(f"[2/5 Search] Total sources collected so far: {len(sources)}")
-            elif node_name == "evaluate":
-                notes = state_delta.get("critique_notes", "")
-                is_suff = state_delta.get("is_sufficient", True)
-                print(f"[3/5 Evaluate] Sufficient: {is_suff} | {notes}")
-            elif node_name == "synthesize":
-                print("[4/5 Synthesize] Draft report generated.")
-            elif node_name == "verify":
-                audit = state_delta.get("citation_audit", {})
-                invalid = audit.get("invalid_indices", [])
-                print(f"[5/5 Verify] Audit complete. Out-of-bounds citations: {invalid if invalid else 'None'}")
-                print("\n" + "=" * 70)
-                print(state_delta.get("verified_report", ""))
-                print("=" * 70)
+    output = agent.invoke(initial_state)
+
+    print("\n" + "=" * 75)
+    print("Verified Research Report and Audit")
+    print("=" * 75 + "\n")
+    print(output["verified_report"])
+
+    with open("report.md", "w", encoding="utf-8") as f:
+        f.write(output["verified_report"])
+    with open("sources.json", "w", encoding="utf-8") as f:
+        json.dump(output["search_results"], f, indent=2, ensure_ascii=False)
+    print("\nSaved report.md and sources.json")
 
 
 if __name__ == "__main__":
