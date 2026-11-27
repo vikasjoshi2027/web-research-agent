@@ -105,6 +105,12 @@ A few practical limitations to keep in mind:
 - Token usage scales with each reflection cycle, so it is best to keep `max_iterations` around 1 or 2 when testing.
 
 ---
+## Fixes and Changes
+
+- **Configurable base_url:** the API base URL is now read from the environment instead of being hardcoded, so it works with different endpoints.
+- **Capped follow-up queries:** limits how many follow-up searches the agent makes, preventing runaway loops and wasted API quota.
+- **Verifier fix:** removed the 300-character cut-off so the verifier checks the full report.
+- **Saved outputs:** each run now saves `report.md` and `sources.json`.
 
 ## License
 
